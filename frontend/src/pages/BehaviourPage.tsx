@@ -513,7 +513,7 @@ export const BehaviourPage: React.FC = () => {
         </div>
 
         {/* Live Waveform Chart */}
-        <WaveformChart data={waveformPoints} cowId={selectedCowId} />
+        <WaveformChart data={waveformPoints} cowId={selectedCowId} isLive={!isStale && hw?.status === 'online'} />
 
         {/* Inference Window & Controls Grid */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mt-6">

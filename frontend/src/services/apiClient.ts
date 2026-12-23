@@ -12,26 +12,47 @@ import { useAuthStore } from '../store/authStore';
 // API CONFIGURATION
 // ------------------------------------------------------------
 
-export const PRODUCTION_API_URL = 'https://gou-nandi.onrender.com';
+export const PRODUCTION_API_URL =
+  import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '') ||
+  'https://gou-nandi.onrender.com';
+
+function isPrivateOrLocalHost(hostname: string): boolean {
+  if (!hostname) return true;
+  if (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '0.0.0.0' ||
+    hostname.endsWith('.local')
+  ) {
+    return true;
+  }
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(hostname)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(hostname)) return true;
+  return false;
+}
 
 export function getEffectiveApiBaseUrl(): string {
   const isBrowser = typeof window !== 'undefined';
-  const isLocalHost = isBrowser && (
-    window.location.hostname === 'localhost' ||
-    window.location.hostname === '127.0.0.1' ||
-    window.location.hostname === '0.0.0.0'
-  );
+  const isLocalHost = isBrowser && isPrivateOrLocalHost(window.location.hostname);
 
-  // 1. If running locally on development machine, ALWAYS use local backend
+  // 1. If running locally on development machine or LAN IP (e.g. 10.254.84.80)
   if (isLocalHost) {
     const storeUrl = useAppStore.getState().apiBaseUrl?.trim().replace(/\/+$/, '');
-    if (storeUrl && (storeUrl.includes('localhost') || storeUrl.includes('127.0.0.1'))) {
-      return storeUrl;
+    if (storeUrl) {
+      try {
+        const parsedHost = new URL(storeUrl.startsWith('http') ? storeUrl : `http://${storeUrl}`).hostname;
+        if (isPrivateOrLocalHost(parsedHost)) {
+          return storeUrl;
+        }
+      } catch {
+        // Ignore parsing errors
+      }
     }
     if (window.location.port === '5173' || window.location.port === '8000') {
       return ''; // Use proxy or same-origin FastAPI
     }
-    return 'http://127.0.0.1:8000';
+    return `http://${window.location.hostname}:8000`;
   }
 
   // 2. If user explicitly configured an API URL in Settings store, respect it

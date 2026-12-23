@@ -13,12 +13,15 @@ Formats standardized AI predictions for live API and dashboard consumption.
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from datetime import datetime, timezone
 import logging
+import os
 from pathlib import Path
 import sys
 import threading
+import time
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import joblib
@@ -50,6 +53,9 @@ MAX_READINGS_PER_COW = 500
 MAX_PREDICTIONS_PER_COW = 100
 # Default window size for behaviour classification
 DEFAULT_WINDOW_SIZE = 20  # Minimum 20 readings for immediate responsiveness
+# Configurable freshness thresholds (tolerant of minor Wi-Fi/cloud jitter without false stale masking)
+DEFAULT_STALE_THRESHOLD_SEC = float(os.environ.get("GOUNANDI_STALE_THRESHOLD_SEC", "15.0"))
+DEFAULT_OFFLINE_THRESHOLD_SEC = float(os.environ.get("GOUNANDI_OFFLINE_THRESHOLD_SEC", "45.0"))
 
 
 def normalize_cow_id(cow_id: Optional[str]) -> str:
@@ -101,10 +107,13 @@ class AIInferenceService:
         self._cow_last_received_at: Dict[str, datetime] = {}
         self._cow_latest_reading: Dict[str, Dict[str, Any]] = {}
         self._cow_total_readings: Dict[str, int] = {}
+        self._cow_seen_reading_ids: Dict[str, Deque[str]] = {}
 
         # Per-cow active alert states and cooldown trackers
         self._cow_active_alerts: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._cow_alert_cooldowns: Dict[str, Dict[str, float]] = {}
+        self._last_ingest_eval_ts: Dict[str, float] = {}
+        self._alert_subscribers: List[Tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
 
         # 1. Behaviour Classifier Artifacts
         self.behaviour_bundle: Optional[Dict[str, Any]] = None
@@ -135,92 +144,124 @@ class AIInferenceService:
         self.lameness_threshold: float = 0.50
         self.lameness_model_version: str = "unavailable"
 
+        # Model loading state and recovery diagnostics
+        self._load_lock = threading.Lock()
+        self._last_reload_attempt: float = 0.0
+        self._model_load_errors: Dict[str, str] = {}
+
         self.load_models()
 
-    def load_models(self) -> Dict[str, bool]:
-        """Load all five AI models with diagnostics."""
-        status = {
-            "behaviour": False,
-            "anomaly": False,
-            "rumination": False,
-            "estrus": False,
-            "lameness": False,
-        }
+    def _attempt_load_model(self, name: str, path: Path, loader_fn: Any) -> bool:
+        """Load a single model bundle with structured error tracking."""
+        if not path.exists():
+            msg = f"Model file missing: {path}"
+            self._model_load_errors[name] = msg
+            logger.error("%s", msg)
+            return False
+        try:
+            bundle = joblib.load(path)
+            loader_fn(bundle)
+            self._model_load_errors.pop(name, None)
+            return True
+        except Exception as exc:
+            self._model_load_errors[name] = str(exc)
+            logger.error("Failed to load %s model from %s: %s", name, path, exc)
+            return False
 
-        # 1. Behaviour Model
-        if self.behaviour_model_path.exists():
-            try:
-                bundle = joblib.load(self.behaviour_model_path)
-                self.behaviour_bundle = bundle
-                self.behaviour_pipeline = bundle["pipeline"]
-                self.behaviour_classes = list(bundle.get("classes", []))
-                self.behaviour_model_version = bundle.get("metadata", {}).get("version", "1.0.0")
-                status["behaviour"] = True
-                logger.info(
-                    "Loaded hardware behaviour model %s (%d classes)",
-                    self.behaviour_model_version,
-                    len(self.behaviour_classes),
-                )
-            except Exception as exc:
-                logger.error("Failed to load behaviour model from %s: %s", self.behaviour_model_path, exc)
+    def load_models(self, only_missing: bool = False) -> Dict[str, bool]:
+        """Load all five AI models with diagnostics (optionally reloading only missing ones)."""
+        with self._load_lock:
+            status = {
+                "behaviour": self.behaviour_pipeline is not None,
+                "anomaly": self.anomaly_pipeline is not None,
+                "rumination": self.rumination_pipeline is not None,
+                "estrus": self.estrus_pipeline is not None,
+                "lameness": self.lameness_pipeline is not None,
+            }
 
-        # 2. Anomaly Model
-        if self.anomaly_model_path.exists():
-            try:
-                bundle = joblib.load(self.anomaly_model_path)
-                self.anomaly_bundle = bundle
-                self.anomaly_pipeline = bundle["pipeline"]
-                self.anomaly_model_version = bundle.get("metadata", {}).get("version", "1.0.0")
-                status["anomaly"] = True
-                logger.info("Loaded hardware anomaly model %s", self.anomaly_model_version)
-            except Exception as exc:
-                logger.error("Failed to load anomaly model from %s: %s", self.anomaly_model_path, exc)
+            if not only_missing or self.behaviour_pipeline is None:
+                def _load_beh(bundle: Dict[str, Any]) -> None:
+                    self.behaviour_bundle = bundle
+                    self.behaviour_pipeline = bundle["pipeline"]
+                    self.behaviour_classes = list(bundle.get("classes", []))
+                    self.behaviour_model_version = bundle.get("metadata", {}).get("version", "1.0.0")
+                    logger.info(
+                        "Loaded hardware behaviour model %s (%d classes)",
+                        self.behaviour_model_version,
+                        len(self.behaviour_classes),
+                    )
+                status["behaviour"] = self._attempt_load_model("behaviour", self.behaviour_model_path, _load_beh)
 
-        # 3. Rumination Model
-        if self.rumination_model_path.exists():
-            try:
-                bundle = joblib.load(self.rumination_model_path)
-                self.rumination_bundle = bundle
-                self.rumination_pipeline = bundle["pipeline"]
-                self.rumination_threshold = float(bundle.get("threshold", 0.40))
-                self.rumination_model_version = bundle.get("metadata", {}).get("version", "1.0.0-hardware")
-                status["rumination"] = True
-                logger.info("Loaded hardware rumination model %s (threshold=%.2f)", self.rumination_model_version, self.rumination_threshold)
-            except Exception as exc:
-                logger.error("Failed to load rumination model from %s: %s", self.rumination_model_path, exc)
+            if not only_missing or self.anomaly_pipeline is None:
+                def _load_anom(bundle: Dict[str, Any]) -> None:
+                    self.anomaly_bundle = bundle
+                    self.anomaly_pipeline = bundle["pipeline"]
+                    self.anomaly_model_version = bundle.get("metadata", {}).get("version", "1.0.0")
+                    logger.info("Loaded hardware anomaly model %s", self.anomaly_model_version)
+                status["anomaly"] = self._attempt_load_model("anomaly", self.anomaly_model_path, _load_anom)
 
-        # 4. Estrus Model
-        if self.estrus_model_path.exists():
-            try:
-                bundle = joblib.load(self.estrus_model_path)
-                self.estrus_bundle = bundle
-                self.estrus_pipeline = bundle.get("model")
-                self.estrus_threshold = float(bundle.get("threshold", 0.12))
-                self.estrus_model_version = bundle.get("metadata", {}).get("version", "1.0.0-daily")
-                status["estrus"] = True
-                logger.info("Loaded daily estrus model %s", self.estrus_model_version)
-            except Exception as exc:
-                logger.error("Failed to load estrus model from %s: %s", self.estrus_model_path, exc)
+            if not only_missing or self.rumination_pipeline is None:
+                def _load_rum(bundle: Dict[str, Any]) -> None:
+                    self.rumination_bundle = bundle
+                    self.rumination_pipeline = bundle["pipeline"]
+                    self.rumination_threshold = float(bundle.get("threshold", 0.40))
+                    self.rumination_model_version = bundle.get("metadata", {}).get("version", "1.0.0-hardware")
+                    logger.info("Loaded hardware rumination model %s (threshold=%.2f)", self.rumination_model_version, self.rumination_threshold)
+                status["rumination"] = self._attempt_load_model("rumination", self.rumination_model_path, _load_rum)
 
-        # 5. Lameness Model
-        if self.lameness_model_path.exists():
-            try:
-                bundle = joblib.load(self.lameness_model_path)
-                self.lameness_bundle = bundle
-                self.lameness_pipeline = bundle.get("model")
-                self.lameness_threshold = float(bundle.get("threshold", 0.50))
-                self.lameness_model_version = bundle.get("metadata", {}).get("version", "1.0.0-daily")
-                status["lameness"] = True
-                logger.info("Loaded daily lameness model %s", self.lameness_model_version)
-            except Exception as exc:
-                logger.error("Failed to load lameness model from %s: %s", self.lameness_model_path, exc)
+            if not only_missing or self.estrus_pipeline is None:
+                def _load_estrus(bundle: Dict[str, Any]) -> None:
+                    self.estrus_bundle = bundle
+                    self.estrus_pipeline = bundle.get("model")
+                    self.estrus_threshold = float(bundle.get("threshold", 0.12))
+                    self.estrus_model_version = bundle.get("metadata", {}).get("version", "1.0.0-daily")
+                    logger.info("Loaded daily estrus model %s", self.estrus_model_version)
+                status["estrus"] = self._attempt_load_model("estrus", self.estrus_model_path, _load_estrus)
 
-        return status
+            if not only_missing or self.lameness_pipeline is None:
+                def _load_lameness(bundle: Dict[str, Any]) -> None:
+                    self.lameness_bundle = bundle
+                    self.lameness_pipeline = bundle.get("model")
+                    self.lameness_threshold = float(bundle.get("threshold", 0.50))
+                    self.lameness_model_version = bundle.get("metadata", {}).get("version", "1.0.0-daily")
+                    logger.info("Loaded daily lameness model %s", self.lameness_model_version)
+                status["lameness"] = self._attempt_load_model("lameness", self.lameness_model_path, _load_lameness)
+
+            return status
+
+    def ensure_models_loaded(self, cooldown_sec: float = 5.0) -> None:
+        """Retry loading any missing model pipelines after transient startup failures."""
+        if (
+            self.behaviour_pipeline is not None
+            and self.anomaly_pipeline is not None
+            and self.rumination_pipeline is not None
+            and self.estrus_pipeline is not None
+            and self.lameness_pipeline is not None
+        ):
+            return
+        now = time.monotonic()
+        if (now - self._last_reload_attempt) < cooldown_sec:
+            return
+        self._last_reload_attempt = now
+        self.load_models(only_missing=True)
 
     def ingest_reading(self, reading: Dict[str, Any]) -> None:
         """Add a validated sensor reading to the appropriate cow buffer."""
         raw_cow = str(reading.get("cow_id") or "COW-001").strip()
         norm_cow = normalize_cow_id(raw_cow)
+
+        # Validate sensor dictionary contains at least one finite numeric measurement
+        sensors = reading.get("sensors")
+        if not isinstance(sensors, dict) or not sensors:
+            logger.warning("Skipping AI buffer ingestion for %s: missing or empty sensors dict.", norm_cow)
+            return
+        has_valid_numeric = any(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(float(v))
+            for v in sensors.values()
+        )
+        if not has_valid_numeric:
+            logger.warning("Skipping AI buffer ingestion for %s: no finite numeric sensor values.", norm_cow)
+            return
 
         recv_str = reading.get("received_at")
         if recv_str:
@@ -232,14 +273,53 @@ class AIInferenceService:
             recv_dt = datetime.now(timezone.utc)
             reading["received_at"] = recv_dt.isoformat()
 
+        coll_str = reading.get("collected_at") or reading.get("received_at")
+        try:
+            coll_dt = datetime.fromisoformat(str(coll_str).replace("Z", "+00:00"))
+        except Exception:
+            coll_dt = recv_dt
+
+        reading_id = reading.get("reading_id")
+
+        # Check full 6-DOF presence before counting towards the AI feature extraction buffer
+        req_channels = ("accel_x", "accel_y", "accel_z", "gyro_x", "gyro_y", "gyro_z")
+        is_6dof_valid = True
+        for ch in req_channels:
+            val = sensors.get(ch)
+            if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or not np.isfinite(float(val)):
+                is_6dof_valid = False
+                break
+
         with self._lock:
+            seen_ids = self._cow_seen_reading_ids.setdefault(norm_cow, deque(maxlen=MAX_READINGS_PER_COW))
+            if reading_id and reading_id in seen_ids:
+                return
+            if reading_id:
+                seen_ids.append(reading_id)
+
             for cid in {raw_cow, norm_cow}:
                 if cid not in self._cow_sensor_buffers:
                     self._cow_sensor_buffers[cid] = deque(maxlen=MAX_READINGS_PER_COW)
                     self._cow_prediction_history[cid] = deque(maxlen=MAX_PREDICTIONS_PER_COW)
-                self._cow_sensor_buffers[cid].append(reading)
-                self._cow_last_received_at[cid] = recv_dt
-                self._cow_latest_reading[cid] = reading
+                if is_6dof_valid:
+                    self._cow_sensor_buffers[cid].append(reading)
+
+                existing_recv = self._cow_last_received_at.get(cid)
+                if existing_recv is None or recv_dt >= existing_recv:
+                    self._cow_last_received_at[cid] = recv_dt
+
+                existing_latest = self._cow_latest_reading.get(cid)
+                should_replace_latest = existing_latest is None
+                if not should_replace_latest:
+                    prev_coll_str = existing_latest.get("collected_at") or existing_latest.get("received_at")
+                    try:
+                        prev_coll_dt = datetime.fromisoformat(str(prev_coll_str).replace("Z", "+00:00"))
+                        should_replace_latest = coll_dt >= prev_coll_dt
+                    except Exception:
+                        should_replace_latest = True
+                if should_replace_latest:
+                    self._cow_latest_reading[cid] = reading
+
                 self._cow_total_readings[cid] = self._cow_total_readings.get(cid, 0) + 1
 
     def ingest_batch(self, readings: List[Dict[str, Any]]) -> int:
@@ -278,6 +358,7 @@ class AIInferenceService:
         window_size: int = DEFAULT_WINDOW_SIZE,
     ) -> Dict[str, Any]:
         """Run complete real-time inference across all five AI modules."""
+        self.ensure_models_loaded()
         target_cow = str(cow_id).strip()
         norm_cow = normalize_cow_id(target_cow)
         with self._lock:
@@ -388,9 +469,10 @@ class AIInferenceService:
                     "model_version": self.behaviour_model_version,
                 }
         else:
+            load_err = self._model_load_errors.get("behaviour")
             behaviour_output = {
                 "status": "not_available",
-                "reason": "Behaviour model not loaded",
+                "reason": f"Behaviour model not loaded: {load_err}" if load_err else "Behaviour model not loaded",
                 "label": None,
                 "probabilities": None,
                 "model_version": self.behaviour_model_version,
@@ -679,10 +761,12 @@ class AIInferenceService:
     def get_cow_freshness(
         self,
         cow_id: str,
-        stale_threshold_sec: float = 6.0,
-        offline_threshold_sec: float = 20.0,
+        stale_threshold_sec: Optional[float] = None,
+        offline_threshold_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Calculate connection freshness from server-side received_at timestamp."""
+        stale_thresh = stale_threshold_sec if stale_threshold_sec is not None else DEFAULT_STALE_THRESHOLD_SEC
+        offline_thresh = offline_threshold_sec if offline_threshold_sec is not None else DEFAULT_OFFLINE_THRESHOLD_SEC
         norm_cow = normalize_cow_id(cow_id)
         with self._lock:
             last_dt = self._cow_last_received_at.get(cow_id) or self._cow_last_received_at.get(norm_cow)
@@ -701,10 +785,10 @@ class AIInferenceService:
 
         now = datetime.now(timezone.utc)
         seconds_since = round(max(0.0, (now - last_dt).total_seconds()), 2)
-        if seconds_since <= stale_threshold_sec:
+        if seconds_since <= stale_thresh:
             hw_status = "online"
             is_stale = False
-        elif seconds_since <= offline_threshold_sec:
+        elif seconds_since <= offline_thresh:
             hw_status = "stale"
             is_stale = True
         else:
@@ -737,6 +821,7 @@ class AIInferenceService:
             return []
 
         with self._lock:
+            prev_active = dict(self._cow_active_alerts.get(norm_cow, {}))
             active = self._cow_active_alerts.setdefault(norm_cow, {})
             cooldowns = self._cow_alert_cooldowns.setdefault(norm_cow, {})
 
@@ -781,6 +866,10 @@ class AIInferenceService:
                     "title": title,
                     "message": estrus.get("interpretation") or "High activity or active mounting detected.",
                     "score": estrus.get("score"),
+                    "risk_level": estrus.get("risk_level"),
+                    "mount_detected": bool(estrus.get("mount_detected")),
+                    "estrus_probability": estrus.get("estrus_probability"),
+                    "activity_surge": estrus.get("activity_surge"),
                     "source": "estrus_screener",
                     "timestamp": now_iso,
                 }
@@ -826,9 +915,70 @@ class AIInferenceService:
                 else:
                     current_alerts[alert_type] = active[alert_type]
 
+        newly_triggered = [
+            alert for key, alert in current_alerts.items()
+            if key not in prev_active or prev_active[key].get("id") != alert.get("id")
+        ]
+
         with self._lock:
             self._cow_active_alerts[norm_cow] = current_alerts
+
+        for new_alert in newly_triggered:
+            self._publish_alert_event("alert_triggered", new_alert)
+
         return list(current_alerts.values())
+
+    def subscribe_alerts(self, loop: asyncio.AbstractEventLoop, queue: asyncio.Queue) -> None:
+        """Register an async queue for immediate real-time alert push notifications."""
+        with self._lock:
+            self._alert_subscribers.append((loop, queue))
+
+    def unsubscribe_alerts(self, queue: asyncio.Queue) -> None:
+        """Remove an SSE subscriber queue."""
+        with self._lock:
+            self._alert_subscribers = [
+                (lp, q) for lp, q in self._alert_subscribers if q is not queue
+            ]
+
+    def _publish_alert_event(self, event_type: str, alert: Dict[str, Any]) -> None:
+        """Broadcast an alert lifecycle event to all connected SSE subscribers."""
+        with self._lock:
+            subscribers = list(self._alert_subscribers)
+        if not subscribers:
+            return
+        payload = {"event": event_type, "alert": alert}
+
+        def _enqueue(q: asyncio.Queue, item: Dict[str, Any]) -> None:
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
+        for loop, queue in subscribers:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(_enqueue, queue, payload)
+            except Exception:
+                pass
+
+    def evaluate_cow_alerts(self, cow_id: str, min_interval_sec: float = 0.8) -> List[Dict[str, Any]]:
+        """Run rolling inference immediately after sensor ingestion to trigger real-time alerts."""
+        norm_cow = normalize_cow_id(cow_id)
+        if self.get_cow_buffer_length(norm_cow) < self.min_samples:
+            return []
+        now = time.monotonic()
+        with self._lock:
+            last_eval = self._last_ingest_eval_ts.get(norm_cow, 0.0)
+            if min_interval_sec > 0.0 and (now - last_eval) < min_interval_sec:
+                return list(self._cow_active_alerts.get(norm_cow, {}).values())
+            self._last_ingest_eval_ts[norm_cow] = now
+        ai_res = self.run_inference_for_cow(cow_id=norm_cow, window_size=self.min_samples)
+        return self._update_alerts_for_cow(norm_cow, ai_res)
 
     def get_all_active_alerts(self) -> List[Dict[str, Any]]:
         """Return all active, deduplicated alerts across all registered cows."""
@@ -841,20 +991,24 @@ class AIInferenceService:
             return all_alerts
 
     def resolve_alert(self, alert_id: str) -> bool:
-        """Mark an alert as resolved on the server."""
+        """Mark an alert as resolved on the server and notify live subscribers."""
+        removed = False
         with self._lock:
             for cow_id, alerts_dict in self._cow_active_alerts.items():
                 keys_to_del = [k for k, v in alerts_dict.items() if v.get("id") == alert_id]
                 if keys_to_del:
                     for k in keys_to_del:
                         del alerts_dict[k]
-                    return True
-            return False
+                    removed = True
+                    break
+        if removed:
+            self._publish_alert_event("alert_resolved", {"id": alert_id})
+        return removed
 
     def get_live_dashboard_payload(
         self,
         cow_id: str,
-        stale_threshold_sec: float = 6.0,
+        stale_threshold_sec: float = DEFAULT_STALE_THRESHOLD_SEC,
     ) -> Dict[str, Any]:
         """Assemble the consolidated live dashboard response contract."""
         norm_cow = normalize_cow_id(cow_id)
@@ -871,17 +1025,18 @@ class AIInferenceService:
             buffer = self._cow_sensor_buffers.get(cow_id) or self._cow_sensor_buffers.get(norm_cow)
             buffer_len = len(buffer) if buffer else 0
 
-        # If in-memory buffer is empty, hydrate from persistent SQLite database
-        if not latest_reading or buffer_len == 0:
+        # If in-memory buffer is empty/insufficient, hydrate ONLY this cow's persistent SQLite readings.
+        # Never seed data from other cows — unpopulated cows must honestly reflect waiting_for_sensor_data.
+        if not latest_reading or buffer_len < self.min_samples:
             try:
                 from src.database import get_db
                 db = get_db()
                 db_readings = db.get_recent_sensor_readings(norm_cow, limit=MAX_READINGS_PER_COW)
-                if db_readings:
+                if db_readings and len(db_readings) > buffer_len:
                     self.ingest_batch(db_readings)
                     with self._lock:
-                        latest_reading = self._cow_latest_reading.get(norm_cow)
-                        buffer = self._cow_sensor_buffers.get(norm_cow)
+                        latest_reading = self._cow_latest_reading.get(cow_id) or self._cow_latest_reading.get(norm_cow)
+                        buffer = self._cow_sensor_buffers.get(cow_id) or self._cow_sensor_buffers.get(norm_cow)
                         buffer_len = len(buffer) if buffer else 0
                     freshness = self.get_cow_freshness(norm_cow, stale_threshold_sec=stale_threshold_sec)
                     hw_status = freshness["status"]
@@ -1000,11 +1155,14 @@ class AIInferenceService:
 
 # Global singleton inference service instance
 _ai_service: Optional[AIInferenceService] = None
+_ai_service_lock = threading.Lock()
 
 
 def get_ai_service() -> AIInferenceService:
-    """Retrieve or initialize the global AI inference service."""
+    """Retrieve or initialize the global AI inference service in a thread-safe manner."""
     global _ai_service
     if _ai_service is None:
-        _ai_service = AIInferenceService()
+        with _ai_service_lock:
+            if _ai_service is None:
+                _ai_service = AIInferenceService()
     return _ai_service

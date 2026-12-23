@@ -95,7 +95,7 @@ export const AnalyticsPage: React.FC = () => {
     loadData();
   }, [isDemoMode]);
 
-  // Transform behaviour distribution into Pie data
+  // Transform behaviour distribution (supports array from /analytics/summary or legacy record map) into Pie data
   const rawBeh = summary?.behaviour_distribution || {
     grazing: 46,
     resting: 34,
@@ -103,11 +103,30 @@ export const AnalyticsPage: React.FC = () => {
     ruminating: 8,
   };
 
-  const pieData = Object.entries(rawBeh).map(([name, count]) => ({
-    name: name.charAt(0).toUpperCase() + name.slice(1),
-    value: count as number,
-    color: BEHAVIOUR_COLORS[name.toLowerCase()] || '#2E7D32',
-  }));
+  const pieData: Array<{ name: string; value: number; color: string }> = Array.isArray(rawBeh)
+    ? rawBeh.map((item: any) => {
+        const name = String(item?.name ?? 'Unknown');
+        return {
+          name,
+          value: Number(item?.value ?? 0),
+          color: String(item?.color || BEHAVIOUR_COLORS[name.toLowerCase()] || '#2E7D32'),
+        };
+      })
+    : Object.entries(rawBeh).map(([name, count]) => ({
+        name: name.charAt(0).toUpperCase() + name.slice(1),
+        value: Number(count ?? 0),
+        color: BEHAVIOUR_COLORS[name.toLowerCase()] || '#2E7D32',
+      }));
+
+  const dominantSlice = summary?.dominant_behaviour
+    ? {
+        name: String(summary.dominant_behaviour.name ?? 'Grazing'),
+        value: Number(summary.dominant_behaviour.percentage ?? 0),
+      }
+    : pieData.reduce(
+        (best, cur) => (cur.value > best.value ? cur : best),
+        pieData[0] ?? { name: 'Grazing', value: 0 }
+      );
 
   // Top Row: Herd Activity Trends (Circadian 24h Area Chart)
   const herdActivityData = [
@@ -145,7 +164,7 @@ export const AnalyticsPage: React.FC = () => {
     const restingHours = (8.2 - (idx % 3) * 0.3).toFixed(1);
     const walkingHours = (2.4 + (idx % 2) * 0.2).toFixed(1);
     const ruminationMin = 410 + (idx % 4) * 15;
-    const healthScore = 98 - (c.alerts_count > 0 ? 12 : idx % 3);
+    const healthScore = 98 - ((c as Partial<CowSummary>).alerts_count ? 12 : idx % 3);
 
     return {
       id: c.id,
@@ -299,8 +318,8 @@ export const AnalyticsPage: React.FC = () => {
                 </PieChart>
               </ResponsiveContainer>
               <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-                <span className="text-xl font-extrabold text-[#263238] dark:text-white">46%</span>
-                <span className="text-[10px] text-[#607067] font-medium">Grazing</span>
+                <span className="text-xl font-extrabold text-[#263238] dark:text-white">{dominantSlice.value}%</span>
+                <span className="text-[10px] text-[#607067] font-medium">{dominantSlice.name}</span>
               </div>
             </div>
           </div>

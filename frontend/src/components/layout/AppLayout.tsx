@@ -16,7 +16,10 @@ import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
 import { MobileDrawer } from './MobileDrawer';
 import { DemoBanner } from './DemoBanner';
+import { RealtimeAlertPopups } from '../alerts/RealtimeAlertPopups';
 import { useAppStore } from '../../store/appStore';
+import { useBackendStatus } from '../../hooks/useBackendStatus';
+import { useRealtimeAlerts } from '../../hooks/useRealtimeAlerts';
 
 interface AppLayoutProps {
   children: React.ReactNode;
@@ -24,6 +27,9 @@ interface AppLayoutProps {
 
 export const AppLayout: React.FC<AppLayoutProps> = ({ children }) => {
   const { isMobileDrawerOpen, setMobileDrawerOpen } = useAppStore();
+  // Continuously monitor /health and real-time heat/health alert SSE stream across all routes
+  useBackendStatus();
+  useRealtimeAlerts();
 
   const mobileNavItems = [
     { to: '/', label: 'Dashboard', icon: LayoutDashboard },
@@ -53,6 +59,9 @@ export const AppLayout: React.FC<AppLayoutProps> = ({ children }) => {
 
         {/* Top Navbar */}
         <Topbar onMenuClick={() => setMobileDrawerOpen(true)} />
+
+        {/* Real-Time Heat & Health Alert Popups */}
+        <RealtimeAlertPopups />
 
         {/* Scrollable Page Body */}
         <main className="flex-1 overflow-y-auto px-4 py-5 sm:px-8 pb-20 lg:pb-6 max-w-7xl w-full mx-auto">

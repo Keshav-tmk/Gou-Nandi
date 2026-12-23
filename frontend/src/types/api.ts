@@ -37,9 +37,19 @@ export interface LiveDashboardResponse {
 
 export interface HealthResponse {
   status: string;
-  service: string;
-  timestamp: string;
-  models_loaded: Record<string, boolean>;
+  readiness?: string;
+  api_online?: boolean;
+  database_available?: boolean;
+  database_status?: string;
+  database_readings_count?: number;
+  database_latest_received_at?: string | null;
+  database_error?: string | null;
+  server_time_utc?: string;
+  models_ready?: boolean;
+  hardware_readings_received?: number;
+  service?: string;
+  timestamp?: string;
+  models_loaded?: Record<string, boolean>;
 }
 
 export interface CowsListResponse {

@@ -21,6 +21,8 @@ export const SettingsPage: React.FC = () => {
     setDemoMode,
     backendStatus,
     setBackendStatus,
+    soundAlertsEnabled,
+    setSoundAlertsEnabled,
   } = useAppStore();
 
   const [inputUrl, setInputUrl] = useState(apiBaseUrl);
@@ -59,9 +61,10 @@ export const SettingsPage: React.FC = () => {
   };
 
   const handleRestoreDefaults = () => {
+    const prodEnvUrl = import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '');
     const defaultUrl = import.meta.env.PROD
-      ? 'https://gou-nandi.onrender.com'
-      : 'http://127.0.0.1:8000';
+      ? (prodEnvUrl || 'https://gou-nandi.onrender.com')
+      : `${window.location.protocol}//${window.location.hostname}:8000`;
     setInputUrl(defaultUrl);
     setApiBaseUrl(defaultUrl);
     setPollingIntervalMs(2000);
@@ -116,11 +119,10 @@ export const SettingsPage: React.FC = () => {
                   key={ms}
                   type="button"
                   onClick={() => setPollingIntervalMs(ms)}
-                  className={`px-4 py-2 rounded-xl text-xs font-semibold transition-all border ${
-                    pollingIntervalMs === ms
+                  className={`px-4 py-2 rounded-xl text-xs font-semibold transition-all border ${pollingIntervalMs === ms
                       ? 'bg-[#2E7D32] text-white border-[#2E7D32] shadow-xs'
                       : 'bg-[#F7F9F4] hover:bg-[#E8F5E9] text-[#607067] hover:text-[#2E7D32] border-[#E3E9E2] dark:bg-gray-800 dark:text-gray-300'
-                  }`}
+                    }`}
                 >
                   {ms / 1000} Second{ms > 1000 ? 's' : ''}
                 </button>
@@ -148,14 +150,33 @@ export const SettingsPage: React.FC = () => {
             </div>
           </div>
 
+          {/* Real-Time Alert Sound Toggle */}
+          <div className="pt-4 border-t border-[#E3E9E2] dark:border-farm-darkBorder">
+            <div className="flex items-center justify-between">
+              <div>
+                <span className="text-xs font-extrabold text-[#263238] dark:text-white block">
+                  Real-Time Heat & Alert Chime
+                </span>
+                <span className="text-xs text-[#607067] dark:text-gray-400 mt-0.5 block">
+                  Play an immediate audio chime alongside popup notifications when heat activity or critical health alerts trigger.
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={soundAlertsEnabled}
+                onChange={(e) => setSoundAlertsEnabled(e.target.checked)}
+                className="w-4 h-4 text-[#2E7D32] accent-[#2E7D32] rounded-md focus:ring-[#2E7D32]"
+              />
+            </div>
+          </div>
+
           {/* Status Message */}
           {saveStatus.type !== 'idle' && (
             <div
-              className={`p-3 rounded-xl text-xs flex items-center gap-2 ${
-                saveStatus.type === 'success'
+              className={`p-3 rounded-xl text-xs flex items-center gap-2 ${saveStatus.type === 'success'
                   ? 'bg-[#E8F5E9] text-[#2E7D32] border border-[#C8E6C9]'
                   : 'bg-[#FFEBEE] text-[#D84343] border border-[#FFCDD2]'
-              }`}
+                }`}
             >
               {saveStatus.type === 'success' ? (
                 <CheckCircle className="w-4 h-4 shrink-0 text-[#2E7D32]" />

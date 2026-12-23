@@ -12,6 +12,10 @@ export interface LivestockAlert {
   title: string;
   message: string;
   score?: number | null;
+  risk_level?: string | null;
+  mount_detected?: boolean;
+  estrus_probability?: number | null;
+  activity_surge?: number | null;
   source?: string;
   timestamp: string;
   resolved?: boolean;

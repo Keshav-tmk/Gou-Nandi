@@ -4,6 +4,7 @@
 // ============================================================
 
 import { create } from 'zustand';
+import { LivestockAlert } from '../types/alerts';
 
 export type AppTheme = 'light' | 'dark';
 export type BackendStatus = 'online' | 'offline' | 'checking';
@@ -44,11 +45,24 @@ interface AppState {
   setLastSuccessfulSync: (isoTime: string | null) => void;
   lastErrorMessage: string | null;
   setLastErrorMessage: (msg: string | null) => void;
+
+  // Real-time Alerts & Toast Popups
+  activeAlerts: LivestockAlert[];
+  setActiveAlerts: (alerts: LivestockAlert[]) => void;
+  upsertActiveAlert: (alert: LivestockAlert) => void;
+  removeActiveAlert: (alertId: string) => void;
+  toastNotifications: LivestockAlert[];
+  pushToastNotification: (alert: LivestockAlert) => void;
+  dismissToastNotification: (alertId: string) => void;
+  soundAlertsEnabled: boolean;
+  setSoundAlertsEnabled: (enabled: boolean) => void;
 }
 
 const STORAGE_KEY_SETTINGS = 'smartlivestock_settings';
 
-const PRODUCTION_API_URL = 'https://gou-nandi.onrender.com';
+const PRODUCTION_API_URL =
+  import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '') ||
+  'https://gou-nandi.onrender.com';
 
 // ============================================================
 // INITIAL THEME
@@ -70,20 +84,34 @@ function getInitialTheme(): AppTheme {
 // INITIAL API URL
 // ============================================================
 
+export function isPrivateOrLocalHost(hostname: string): boolean {
+  if (!hostname) return true;
+  if (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '0.0.0.0' ||
+    hostname.endsWith('.local')
+  ) {
+    return true;
+  }
+  // Check private IPv4 ranges: 10.x.x.x, 192.168.x.x, 172.16-31.x.x
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(hostname)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(hostname)) return true;
+  return false;
+}
+
 function getInitialApiUrl(): string {
   const envUrl = import.meta.env.VITE_API_BASE_URL?.trim();
 
-  // If in browser on localhost / 127.0.0.1, ALWAYS target the local backend
+  // If in browser on localhost, LAN IP (e.g. 10.254.84.80), or port 8000/5173
   if (typeof window !== 'undefined') {
-    const isLocal =
-      window.location.hostname === 'localhost' ||
-      window.location.hostname === '127.0.0.1' ||
-      window.location.hostname === '0.0.0.0';
+    const isLocal = isPrivateOrLocalHost(window.location.hostname);
     if (isLocal) {
       if (window.location.port === '5173' || window.location.port === '8000') {
         return '';
       }
-      return 'http://127.0.0.1:8000';
+      return `http://${window.location.hostname}:8000`;
     }
   }
 
@@ -244,5 +272,55 @@ export const useAppStore = create<AppState>((set, get) => {
 
     setLastErrorMessage: (msg) =>
       set({ lastErrorMessage: msg }),
+
+    // Real-time Alerts & Toast Popups
+    activeAlerts: [],
+
+    setActiveAlerts: (alerts) =>
+      set({ activeAlerts: alerts }),
+
+    upsertActiveAlert: (alert) =>
+      set((state) => {
+        const exists = state.activeAlerts.some((a) => a.id === alert.id);
+        const next = exists
+          ? state.activeAlerts.map((a) => (a.id === alert.id ? alert : a))
+          : [alert, ...state.activeAlerts];
+        return { activeAlerts: next };
+      }),
+
+    removeActiveAlert: (alertId) =>
+      set((state) => ({
+        activeAlerts: state.activeAlerts.filter((a) => a.id !== alertId),
+        toastNotifications: state.toastNotifications.filter((t) => t.id !== alertId),
+      })),
+
+    toastNotifications: [],
+
+    pushToastNotification: (alert) =>
+      set((state) => {
+        if (state.toastNotifications.some((t) => t.id === alert.id)) {
+          return state;
+        }
+        return {
+          toastNotifications: [alert, ...state.toastNotifications].slice(0, 4),
+        };
+      }),
+
+    dismissToastNotification: (alertId) =>
+      set((state) => ({
+        toastNotifications: state.toastNotifications.filter((t) => t.id !== alertId),
+      })),
+
+    soundAlertsEnabled:
+      typeof localStorage === 'undefined'
+        ? true
+        : localStorage.getItem(`${STORAGE_KEY_SETTINGS}_sound_alerts`) !== 'false',
+
+    setSoundAlertsEnabled: (enabled) => {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(`${STORAGE_KEY_SETTINGS}_sound_alerts`, String(enabled));
+      }
+      set({ soundAlertsEnabled: enabled });
+    },
   };
 });

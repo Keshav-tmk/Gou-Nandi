@@ -23,7 +23,10 @@ export const Topbar: React.FC<TopbarProps> = ({ onMenuClick, onRefresh, isRefres
     backendStatus,
     isPollingPaused,
     togglePollingPaused,
+    activeAlerts,
   } = useAppStore();
+
+  const hasHeatAlert = activeAlerts.some((a) => a.type === 'estrus_surge');
 
   const { farmer, farm, logout } = useAuthStore();
 
@@ -98,13 +101,31 @@ export const Topbar: React.FC<TopbarProps> = ({ onMenuClick, onRefresh, isRefres
           </button>
         )}
 
-        {/* Alerts Link */}
+        {/* Alerts Link with Real-Time Active Badge */}
         <Link
           to="/alerts"
-          className="p-2 rounded-xl text-[#607067] dark:text-gray-300 hover:bg-[#F7F9F4] dark:hover:bg-gray-800 transition-colors relative"
+          className={`p-2 rounded-xl transition-colors relative ${
+            hasHeatAlert
+              ? 'text-amber-600 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/30 dark:text-amber-300'
+              : 'text-[#607067] dark:text-gray-300 hover:bg-[#F7F9F4] dark:hover:bg-gray-800'
+          }`}
           aria-label="View active alerts"
+          title={
+            activeAlerts.length > 0
+              ? `${activeAlerts.length} active alert${activeAlerts.length > 1 ? 's' : ''}`
+              : 'View active alerts'
+          }
         >
-          <Bell className="w-4 h-4" />
+          <Bell className={`w-4 h-4 ${hasHeatAlert ? 'animate-pulse' : ''}`} />
+          {activeAlerts.length > 0 && (
+            <span
+              className={`absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full text-[10px] font-extrabold text-white flex items-center justify-center shadow-xs ${
+                hasHeatAlert ? 'bg-amber-500' : 'bg-[#D32F2F]'
+              }`}
+            >
+              {activeAlerts.length > 9 ? '9+' : activeAlerts.length}
+            </span>
+          )}
         </Link>
 
         {/* Theme Toggle Button */}

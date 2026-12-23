@@ -112,10 +112,46 @@ class DatabaseManager:
         self.seed_defaults()
 
     def get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        try:
+            conn.execute("PRAGMA journal_mode = WAL;")
+        except sqlite3.OperationalError:
+            pass
         return conn
+
+    def check_database_health(self) -> Dict[str, Any]:
+        """Verify SQLite database availability and return live row counts."""
+        try:
+            with self._lock, self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT 1")
+                cursor.execute("SELECT COUNT(*) FROM sensor_readings")
+                readings_count = int(cursor.fetchone()[0])
+                cursor.execute("SELECT COUNT(*) FROM cows")
+                cows_count = int(cursor.fetchone()[0])
+                cursor.execute("SELECT MAX(received_at) FROM sensor_readings")
+                latest_received_at = cursor.fetchone()[0]
+            return {
+                "available": True,
+                "status": "ok",
+                "readings_count": readings_count,
+                "cows_count": cows_count,
+                "latest_received_at": latest_received_at,
+                "error": None,
+            }
+        except Exception as exc:
+            logger.error("Database health check failed: %s", exc)
+            return {
+                "available": False,
+                "status": "error",
+                "readings_count": 0,
+                "cows_count": 0,
+                "latest_received_at": None,
+                "error": str(exc),
+            }
 
     def init_db(self) -> None:
         """Create database tables if they do not exist."""
@@ -205,8 +241,13 @@ class DatabaseManager:
                 cow_id TEXT NOT NULL,
                 device_id TEXT,
                 farmer_id TEXT,
+                reading_id TEXT,
                 timestamp TEXT NOT NULL,
+                collected_at TEXT,
                 received_at TEXT NOT NULL,
+                timestamp_valid INTEGER DEFAULT 1,
+                timestamp_source TEXT,
+                queued_age_ms INTEGER DEFAULT 0,
                 accel_x REAL,
                 accel_y REAL,
                 accel_z REAL,
@@ -217,8 +258,25 @@ class DatabaseManager:
                 raw_json TEXT
             );
             """)
+
+            # Safe non-destructive schema migration for existing SQLite databases
+            cursor.execute("PRAGMA table_info(sensor_readings)")
+            existing_cols = {row[1] for row in cursor.fetchall()}
+            migrations = [
+                ("reading_id", "TEXT"),
+                ("collected_at", "TEXT"),
+                ("timestamp_valid", "INTEGER DEFAULT 1"),
+                ("timestamp_source", "TEXT"),
+                ("queued_age_ms", "INTEGER DEFAULT 0"),
+            ]
+            for col_name, col_type in migrations:
+                if col_name not in existing_cols:
+                    cursor.execute(f"ALTER TABLE sensor_readings ADD COLUMN {col_name} {col_type};")
+
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_sensor_readings_cow ON sensor_readings(cow_id, received_at DESC);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_sensor_readings_collected ON sensor_readings(cow_id, collected_at DESC, id DESC);")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_sensor_readings_time ON sensor_readings(received_at DESC);")
+            cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sensor_readings_reading_id ON sensor_readings(reading_id) WHERE reading_id IS NOT NULL;")
 
             conn.commit()
             logger.info("GouNandi database initialized at %s", self.db_path)
@@ -536,8 +594,60 @@ class DatabaseManager:
     # CATTLE MANAGEMENT & FARMER DATA ISOLATION
     # ============================================================
 
+    def ensure_farmer_has_cows(self, farmer_id: str) -> List[Dict[str, Any]]:
+        """Provision starter dairy cattle if a newly registered farmer has none."""
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) FROM cows WHERE farmer_id = ?", (farmer_id,))
+            if cursor.fetchone()[0] > 0:
+                cursor.execute("""
+                SELECT cow_id, farmer_id, farm_id, name, tag, breed, device_id,
+                       date_of_birth, lactation_stage, weight_kg, created_at
+                FROM cows
+                WHERE farmer_id = ?
+                ORDER BY cow_id ASC
+                """, (farmer_id,))
+                return [dict(row) for row in cursor.fetchall()]
+
+            # Retrieve farm_id for this farmer
+            cursor.execute("SELECT farm_id FROM farms WHERE farmer_id = ?", (farmer_id,))
+            farm_row = cursor.fetchone()
+            farm_id = farm_row[0] if farm_row else f"FARM_LOC_{secrets.token_hex(2).upper()}"
+
+            # Calculate next global cow number
+            cursor.execute("SELECT COUNT(*) FROM cows")
+            start_num = cursor.fetchone()[0] + 1
+            now_iso = datetime.now(timezone.utc).isoformat()
+
+            starter_cows = [
+                (f"COW-{start_num:03d}", farmer_id, farm_id, "Lakshmi", f"TAG-{start_num:03d}", "Gir", f"ESP32_{secrets.token_hex(2).upper()}", "2021-03-15", "Mid-lactation", 420.0, now_iso),
+                (f"COW-{start_num+1:03d}", farmer_id, farm_id, "Ganga", f"TAG-{start_num+1:03d}", "Sahiwal", f"ESP32_{secrets.token_hex(2).upper()}", "2020-08-10", "Early-lactation", 445.0, now_iso),
+                (f"COW-{start_num+2:03d}", farmer_id, farm_id, "Gauri", f"TAG-{start_num+2:03d}", "Red Sindhi", f"ESP32_{secrets.token_hex(2).upper()}", "2022-01-20", "Dry", 405.0, now_iso),
+            ]
+            for c in starter_cows:
+                cursor.execute("""
+                INSERT INTO cows (cow_id, farmer_id, farm_id, name, tag, breed, device_id, date_of_birth, lactation_stage, weight_kg, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, c)
+                cursor.execute("""
+                INSERT OR IGNORE INTO device_mappings (device_id, cow_id, farmer_id, farm_id, is_active, created_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                """, (c[6], c[0], c[1], c[2], now_iso))
+
+            cursor.execute("UPDATE farms SET number_of_cattle = 3 WHERE farmer_id = ?", (farmer_id,))
+            conn.commit()
+
+            cursor.execute("""
+            SELECT cow_id, farmer_id, farm_id, name, tag, breed, device_id,
+                   date_of_birth, lactation_stage, weight_kg, created_at
+            FROM cows
+            WHERE farmer_id = ?
+            ORDER BY cow_id ASC
+            """, (farmer_id,))
+            return [dict(row) for row in cursor.fetchall()]
+
     def get_farmer_cows(self, farmer_id: str) -> List[Dict[str, Any]]:
-        """Retrieve only cows owned by the specified farmer."""
+        """Retrieve cows owned by the specified farmer with auto-provisioning."""
         with self._lock, self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -547,7 +657,10 @@ class DatabaseManager:
             WHERE farmer_id = ?
             ORDER BY cow_id ASC
             """, (farmer_id,))
-            return [dict(row) for row in cursor.fetchall()]
+            rows = [dict(row) for row in cursor.fetchall()]
+        if not rows:
+            return self.ensure_farmer_has_cows(farmer_id)
+        return rows
 
     def get_all_cows_admin(self) -> List[Dict[str, Any]]:
         """Retrieve all cows in system (for backward-compatibility and unauthenticated tests)."""
@@ -676,9 +789,94 @@ class DatabaseManager:
                 }
             return None
 
+    def assign_device_to_cow(self, device_id: str, cow_id: str) -> bool:
+        """Dynamically link a hardware collar device to a target cow profile."""
+        clean_dev = device_id.strip()
+        norm_cow = cow_id.strip().upper()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.cursor()
+            cow = self.get_cow(norm_cow)
+            if not cow:
+                return False
+            farmer_id = cow.get("farmer_id", "FARM_001")
+            farm_id = cow.get("farm_id", "FARM_LOC_001")
+
+            cursor.execute("""
+            INSERT INTO device_mappings (device_id, cow_id, farmer_id, farm_id, is_active, created_at)
+            VALUES (?, ?, ?, ?, 1, ?)
+            ON CONFLICT(device_id) DO UPDATE SET
+                cow_id = excluded.cow_id,
+                farmer_id = excluded.farmer_id,
+                farm_id = excluded.farm_id,
+                is_active = 1
+            """, (clean_dev, norm_cow, farmer_id, farm_id, now_iso))
+
+            cursor.execute("UPDATE cows SET device_id = ? WHERE cow_id = ?", (clean_dev, norm_cow))
+            conn.commit()
+            return True
+
     # ============================================================
     # SENSOR TELEMETRY PERSISTENCE OPERATIONS
     # ============================================================
+
+    def insert_sensor_reading_idempotent(
+        self,
+        cow_id: str,
+        device_id: Optional[str],
+        farmer_id: Optional[str],
+        timestamp: str,
+        received_at: str,
+        sensors: Dict[str, float],
+        reading_id: Optional[str] = None,
+        collected_at: Optional[str] = None,
+        timestamp_valid: bool = True,
+        timestamp_source: Optional[str] = None,
+        queued_age_ms: int = 0,
+    ) -> Dict[str, Any]:
+        """Persist a single ESP32 sensor reading with optional reading_id idempotency."""
+        norm_cow = cow_id.strip().upper()
+        clean_rid = reading_id.strip() if reading_id and str(reading_id).strip() else None
+        eff_collected = collected_at or received_at
+        ax = float(sensors.get("accel_x")) if sensors.get("accel_x") is not None else None
+        ay = float(sensors.get("accel_y")) if sensors.get("accel_y") is not None else None
+        az = float(sensors.get("accel_z")) if sensors.get("accel_z") is not None else None
+        gx = float(sensors.get("gyro_x")) if sensors.get("gyro_x") is not None else None
+        gy = float(sensors.get("gyro_y")) if sensors.get("gyro_y") is not None else None
+        gz = float(sensors.get("gyro_z")) if sensors.get("gyro_z") is not None else None
+        temp = sensors.get("temperature_c") if sensors.get("temperature_c") is not None else sensors.get("temp")
+        temp_c = float(temp) if temp is not None else None
+        raw_json = json.dumps(sensors)
+
+        with self._lock, self.get_connection() as conn:
+            cursor = conn.cursor()
+            if clean_rid is not None:
+                cursor.execute("SELECT id FROM sensor_readings WHERE reading_id = ? LIMIT 1", (clean_rid,))
+                existing = cursor.fetchone()
+                if existing:
+                    return {"id": int(existing["id"]), "duplicate": True}
+
+            try:
+                cursor.execute("""
+                INSERT INTO sensor_readings (
+                    cow_id, device_id, farmer_id, reading_id, timestamp, collected_at, received_at,
+                    timestamp_valid, timestamp_source, queued_age_ms,
+                    accel_x, accel_y, accel_z, gyro_x, gyro_y, gyro_z, temperature_c, raw_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    norm_cow, device_id, farmer_id, clean_rid, timestamp, eff_collected, received_at,
+                    1 if timestamp_valid else 0, timestamp_source, int(queued_age_ms or 0),
+                    ax, ay, az, gx, gy, gz, temp_c, raw_json
+                ))
+                conn.commit()
+                return {"id": int(cursor.lastrowid), "duplicate": False}
+            except sqlite3.IntegrityError:
+                if clean_rid is not None:
+                    cursor.execute("SELECT id FROM sensor_readings WHERE reading_id = ? LIMIT 1", (clean_rid,))
+                    existing = cursor.fetchone()
+                    if existing:
+                        return {"id": int(existing["id"]), "duplicate": True}
+                raise
 
     def insert_sensor_reading(
         self,
@@ -688,54 +886,42 @@ class DatabaseManager:
         timestamp: str,
         received_at: str,
         sensors: Dict[str, float],
+        **kwargs: Any,
     ) -> int:
         """Persist a single physical sensor reading from ESP32 into SQLite."""
-        norm_cow = cow_id.strip().upper()
-        ax = float(sensors.get("accel_x")) if sensors.get("accel_x") is not None else None
-        ay = float(sensors.get("accel_y")) if sensors.get("accel_y") is not None else None
-        az = float(sensors.get("accel_z")) if sensors.get("accel_z") is not None else None
-        gx = float(sensors.get("gyro_x")) if sensors.get("gyro_x") is not None else None
-        gy = float(sensors.get("gyro_y")) if sensors.get("gyro_y") is not None else None
-        gz = float(sensors.get("gyro_z")) if sensors.get("gyro_z") is not None else None
-        temp = sensors.get("temperature_c") if sensors.get("temperature_c") is not None else sensors.get("temp")
-        temp_c = float(temp) if temp is not None else None
-
-        raw_json = json.dumps(sensors)
-
-        with self._lock, self.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-            INSERT INTO sensor_readings (
-                cow_id, device_id, farmer_id, timestamp, received_at,
-                accel_x, accel_y, accel_z, gyro_x, gyro_y, gyro_z, temperature_c, raw_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                norm_cow, device_id, farmer_id, timestamp, received_at,
-                ax, ay, az, gx, gy, gz, temp_c, raw_json
-            ))
-            conn.commit()
-            return cursor.lastrowid
+        res = self.insert_sensor_reading_idempotent(
+            cow_id=cow_id,
+            device_id=device_id,
+            farmer_id=farmer_id,
+            timestamp=timestamp,
+            received_at=received_at,
+            sensors=sensors,
+            **kwargs,
+        )
+        return int(res["id"])
 
     def get_latest_sensor_reading(self, cow_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Retrieve the latest sensor reading from SQLite, optionally filtered by cow_id."""
+        """Retrieve the newest collected sensor reading from SQLite, optionally filtered by cow_id."""
         with self._lock, self.get_connection() as conn:
             cursor = conn.cursor()
             if cow_id:
                 norm_cow = cow_id.strip().upper()
                 cursor.execute("""
-                SELECT id, cow_id, device_id, farmer_id, timestamp, received_at,
+                SELECT id, cow_id, device_id, farmer_id, reading_id, timestamp, collected_at, received_at,
+                       timestamp_valid, timestamp_source, queued_age_ms,
                        accel_x, accel_y, accel_z, gyro_x, gyro_y, gyro_z, temperature_c
                 FROM sensor_readings
                 WHERE cow_id = ? OR REPLACE(cow_id, '-', '') = REPLACE(?, '-', '')
-                ORDER BY id DESC
+                ORDER BY COALESCE(collected_at, received_at) DESC, id DESC
                 LIMIT 1
                 """, (norm_cow, norm_cow))
             else:
                 cursor.execute("""
-                SELECT id, cow_id, device_id, farmer_id, timestamp, received_at,
+                SELECT id, cow_id, device_id, farmer_id, reading_id, timestamp, collected_at, received_at,
+                       timestamp_valid, timestamp_source, queued_age_ms,
                        accel_x, accel_y, accel_z, gyro_x, gyro_y, gyro_z, temperature_c
                 FROM sensor_readings
-                ORDER BY id DESC
+                ORDER BY COALESCE(collected_at, received_at) DESC, id DESC
                 LIMIT 1
                 """)
             row = cursor.fetchone()
@@ -746,29 +932,30 @@ class DatabaseManager:
     def get_recent_sensor_readings(
         self, cow_id: Optional[str] = None, limit: int = 50
     ) -> List[Dict[str, Any]]:
-        """Retrieve recent sensor readings from SQLite in ascending chronological order."""
+        """Retrieve recent sensor readings from SQLite in ascending collection chronological order."""
         with self._lock, self.get_connection() as conn:
             cursor = conn.cursor()
             if cow_id:
                 norm_cow = cow_id.strip().upper()
                 cursor.execute("""
-                SELECT id, cow_id, device_id, farmer_id, timestamp, received_at,
+                SELECT id, cow_id, device_id, farmer_id, reading_id, timestamp, collected_at, received_at,
+                       timestamp_valid, timestamp_source, queued_age_ms,
                        accel_x, accel_y, accel_z, gyro_x, gyro_y, gyro_z, temperature_c
                 FROM sensor_readings
                 WHERE cow_id = ? OR REPLACE(cow_id, '-', '') = REPLACE(?, '-', '')
-                ORDER BY id DESC
+                ORDER BY COALESCE(collected_at, received_at) DESC, id DESC
                 LIMIT ?
                 """, (norm_cow, norm_cow, limit))
             else:
                 cursor.execute("""
-                SELECT id, cow_id, device_id, farmer_id, timestamp, received_at,
+                SELECT id, cow_id, device_id, farmer_id, reading_id, timestamp, collected_at, received_at,
+                       timestamp_valid, timestamp_source, queued_age_ms,
                        accel_x, accel_y, accel_z, gyro_x, gyro_y, gyro_z, temperature_c
                 FROM sensor_readings
-                ORDER BY id DESC
+                ORDER BY COALESCE(collected_at, received_at) DESC, id DESC
                 LIMIT ?
                 """, (limit,))
             rows = cursor.fetchall()
-            # Return in chronological order (oldest to newest) as expected by window analysis & charts
             readings = [self._row_to_reading_dict(r) for r in reversed(rows)]
             return readings
 
@@ -784,13 +971,19 @@ class DatabaseManager:
             "temperature_c": row["temperature_c"],
         }
         sensor_count = sum(1 for v in sensors.values() if v is not None)
+        keys = set(row.keys())
         return {
             "id": row["id"],
+            "reading_id": row["reading_id"] if "reading_id" in keys else None,
             "cow_id": row["cow_id"],
             "device_id": row["device_id"],
             "farmer_id": row["farmer_id"],
             "timestamp": row["timestamp"],
+            "collected_at": row["collected_at"] if "collected_at" in keys and row["collected_at"] else row["received_at"],
             "received_at": row["received_at"],
+            "timestamp_valid": bool(row["timestamp_valid"]) if "timestamp_valid" in keys and row["timestamp_valid"] is not None else True,
+            "timestamp_source": row["timestamp_source"] if "timestamp_source" in keys else None,
+            "queued_age_ms": row["queued_age_ms"] if "queued_age_ms" in keys and row["queued_age_ms"] is not None else 0,
             "sensors": sensors,
             "sensor_count": sensor_count,
         }

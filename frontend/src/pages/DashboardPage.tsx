@@ -35,7 +35,7 @@ import { MetricCard } from '../components/telemetry/MetricCard';
 import { LoadingSkeleton } from '../components/common/LoadingSkeleton';
 import { Chip } from '../components/common/Chip';
 import { formatSensorValue } from '../utils/telemetry';
-import { formatRelativeSeconds } from '../utils/formatTime';
+import { formatRelativeSeconds, formatDateTime } from '../utils/formatTime';
 import { DEMO_COW_PROFILES } from '../data/cows';
 import { CowSummary } from '../types/cow';
 import {
@@ -64,19 +64,48 @@ const BEHAVIOUR_COLORS: Record<string, string> = {
 
 export const DashboardPage: React.FC = () => {
   const navigate = useNavigate();
-  const { selectedCowId, setSelectedCowId, isDemoMode } = useAppStore();
+  const { selectedCowId, setSelectedCowId, isDemoMode, backendStatus } = useAppStore();
   const { farmer, farm } = useAuthStore();
-  const { dashboardData, waveformPoints, isLoading } = useTelemetry(selectedCowId);
+  const [cowsList, setCowsList] = useState<CowSummary[]>([]);
+  const [cowsResolvedForFarmer, setCowsResolvedForFarmer] = useState<string | null>(null);
+
+  const currentFarmerKey = farmer?.farmer_id ?? 'anon';
+  const isCowVerifiedForFarmer =
+    isDemoMode ||
+    !farmer?.farmer_id ||
+    (cowsResolvedForFarmer === currentFarmerKey &&
+      (cowsList.length === 0 || cowsList.some((c: any) => c.id === selectedCowId)));
+
+  const telemetryTargetCowId = isCowVerifiedForFarmer ? selectedCowId : '';
+  const { dashboardData, waveformPoints, isLoading, fetchError, refreshNow } = useTelemetry(telemetryTargetCowId);
   const aiModules = useAiResults(dashboardData?.ai, dashboardData?.sensor?.timestamp);
   const { alerts, activeAlerts, resolveAlert } = useAlerts();
-
-  const [cowsList, setCowsList] = useState<CowSummary[]>([]);
   const [herdStats, setHerdStats] = useState({
     totalCows: 8,
     healthyCows: 8,
     attentionCows: 0,
     activeAlerts: 0,
   });
+
+  // Dynamic Hourly circadian activity rhythm data from /analytics/summary
+  const [rhythmData, setRhythmData] = useState<any[]>([
+    { hour: '00:00', grazing: 8, resting: 78, walking: 4 },
+    { hour: '04:00', grazing: 35, resting: 50, walking: 15 },
+    { hour: '08:00', grazing: 72, resting: 12, walking: 16 },
+    { hour: '12:00', grazing: 25, resting: 65, walking: 10 },
+    { hour: '16:00', grazing: 68, resting: 15, walking: 17 },
+    { hour: '20:00', grazing: 14, resting: 76, walking: 10 },
+  ]);
+
+  // Dynamic Daily Behaviour Distribution Donut Data from /analytics/summary
+  const [donutData, setDonutData] = useState<any[]>([
+    { name: 'Grazing', value: 46, color: '#2E7D32' },
+    { name: 'Resting', value: 34, color: '#7B1FA2' },
+    { name: 'Walking', value: 12, color: '#1976D2' },
+    { name: 'Ruminating', value: 8, color: '#66BB6A' },
+  ]);
+
+  const [dominantActivity, setDominantActivity] = useState({ name: 'Grazing', percentage: 46 });
 
   // Fetch summary & herd cows
   useEffect(() => {
@@ -87,21 +116,41 @@ export const DashboardPage: React.FC = () => {
           cowsService.listCows(),
         ]);
 
-        if (sumRes.status === 'fulfilled' && sumRes.value && (sumRes.value as any).herd) {
-          const h = (sumRes.value as any).herd;
-          setHerdStats({
-            totalCows: h.total_cows || 8,
-            healthyCows: h.healthy_cows || 8,
-            attentionCows: h.attention_cows || 0,
-            activeAlerts: h.active_alerts_count || 0,
-          });
+        if (sumRes.status === 'fulfilled' && sumRes.value) {
+          const val: any = sumRes.value;
+          if (val.herd) {
+            setHerdStats({
+              totalCows: val.herd.total_cows || 8,
+              healthyCows: val.herd.healthy_cows || 8,
+              attentionCows: val.herd.attention_cows || 0,
+              activeAlerts: val.herd.active_alerts_count || 0,
+            });
+          }
+          if (val.circadian_rhythm && Array.isArray(val.circadian_rhythm) && val.circadian_rhythm.length > 0) {
+            setRhythmData(val.circadian_rhythm);
+          }
+          if (val.behaviour_distribution && Array.isArray(val.behaviour_distribution) && val.behaviour_distribution.length > 0) {
+            setDonutData(val.behaviour_distribution);
+          }
+          if (val.dominant_behaviour) {
+            setDominantActivity({
+              name: val.dominant_behaviour.name || 'Grazing',
+              percentage: val.dominant_behaviour.percentage || 46,
+            });
+          }
         }
 
         if (cowRes.status === 'fulfilled' && cowRes.value && cowRes.value.cows) {
-          setCowsList(cowRes.value.cows);
-          if (cowRes.value.cows.length > 0 && !cowRes.value.cows.some((c: any) => c.id === selectedCowId)) {
-            setSelectedCowId(cowRes.value.cows[0].id);
+          const cows = cowRes.value.cows;
+          setCowsList(cows);
+          if (cows.length > 0) {
+            const isCurrentBelonging = cows.some((c: any) => c.id === selectedCowId);
+            if (!isCurrentBelonging) {
+              const liveCollarCow = cows.find((c: any) => c.has_live_telemetry || c.deviceId === 'ESP32_001');
+              setSelectedCowId(liveCollarCow ? liveCollarCow.id : cows[0].id);
+            }
           }
+          setCowsResolvedForFarmer(farmer?.farmer_id ?? 'anon');
         } else {
           // Fallback to local 8 demo cows
           const fallback: CowSummary[] = DEMO_COW_PROFILES.map((p, idx) => ({
@@ -122,7 +171,9 @@ export const DashboardPage: React.FC = () => {
       }
     }
     loadData();
-  }, [alerts, isDemoMode]);
+    const interval = setInterval(loadData, 4000);
+    return () => clearInterval(interval);
+  }, [alerts, isDemoMode, farmer?.farmer_id]);
 
   const hw = dashboardData?.hardware;
   const sensor = dashboardData?.sensor?.values;
@@ -131,24 +182,6 @@ export const DashboardPage: React.FC = () => {
   const rawTemp = sensor?.temperature_c;
   const tempDisplay = rawTemp !== null && rawTemp !== undefined ? `${rawTemp.toFixed(1)}` : 'Unavailable';
   const tempUnit = rawTemp !== null && rawTemp !== undefined ? '°C' : undefined;
-
-  // Hourly circadian activity rhythm data
-  const rhythmData = [
-    { hour: '00:00', grazing: 8, resting: 78, walking: 4 },
-    { hour: '04:00', grazing: 35, resting: 50, walking: 15 },
-    { hour: '08:00', grazing: 72, resting: 12, walking: 16 },
-    { hour: '12:00', grazing: 25, resting: 65, walking: 10 },
-    { hour: '16:00', grazing: 68, resting: 15, walking: 17 },
-    { hour: '20:00', grazing: 14, resting: 76, walking: 10 },
-  ];
-
-  // Daily Behaviour Distribution Donut Data
-  const donutData = [
-    { name: 'Grazing', value: 46, color: '#2E7D32' },
-    { name: 'Resting', value: 34, color: '#7B1FA2' },
-    { name: 'Walking', value: 12, color: '#1976D2' },
-    { name: 'Ruminating', value: 8, color: '#66BB6A' },
-  ];
 
   return (
     <div className="space-y-6">
@@ -286,6 +319,11 @@ export const DashboardPage: React.FC = () => {
                   <div className="text-[10px] text-[#607067] font-mono">
                     {cow.id}
                   </div>
+                  {(cow.id === 'COW-001' || cow.deviceId === 'ESP32_001') && (
+                    <span className="inline-block mt-0.5 px-1 py-0.2 rounded text-[8px] font-bold bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700">
+                      LIVE COLLAR
+                    </span>
+                  )}
                 </div>
 
                 <div className="mt-2 pt-2 border-t border-[#E3E9E2]/60">
@@ -410,8 +448,8 @@ export const DashboardPage: React.FC = () => {
                 </PieChart>
               </ResponsiveContainer>
               <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-                <span className="text-xl font-extrabold text-[#263238] dark:text-white">46%</span>
-                <span className="text-[10px] text-[#607067] font-medium">Grazing</span>
+                <span className="text-xl font-extrabold text-[#263238] dark:text-white">{dominantActivity.percentage}%</span>
+                <span className="text-[10px] text-[#607067] font-medium">{dominantActivity.name}</span>
               </div>
             </div>
           </div>
@@ -460,17 +498,83 @@ export const DashboardPage: React.FC = () => {
         {/* Live Collar Telemetry Preview */}
         <div>
           <SectionHeader
-            title={`Live Collar Telemetry — Monitored Animal: ${selectedCowId}`}
-            subtitle={`Hardware readings from ${hw?.device_id || 'COLLAR-ESP32-001'} • Freshness: ${formatRelativeSeconds(hw?.seconds_since_last_reading)}`}
+            title={`Live Collar Telemetry — Monitored Animal: ${selectedCowId || '--'}`}
+            subtitle={`Device: ${hw?.device_id && hw.device_id !== '--' ? hw.device_id : 'No collar data yet'} • Sensor time: ${formatDateTime(dashboardData?.sensor?.timestamp)} • Server received: ${formatDateTime(hw?.last_received_at || dashboardData?.sensor?.received_at)} (${formatRelativeSeconds(hw?.seconds_since_last_reading)})`}
             action={
-              <Link
-                to="/behaviour"
-                className="text-xs font-semibold text-[#2E7D32] hover:text-[#1B5E20] dark:text-emerald-400 flex items-center gap-1"
-              >
-                Full Collar Telemetry <ArrowRight className="w-3.5 h-3.5" />
-              </Link>
+              <div className="flex items-center gap-2.5 flex-wrap">
+                {hw?.status === 'online' && <Chip label="COLLAR ONLINE" variant="success" dot />}
+                {hw?.status === 'stale' && <Chip label="LAST KNOWN (STALE)" variant="warning" dot />}
+                {hw?.status === 'offline' && <Chip label="COLLAR OFFLINE" variant="danger" dot />}
+                {(!hw?.status || hw?.status === 'waiting_for_sensor_data') && (
+                  <Chip label="WAITING FOR DATA" variant="neutral" dot />
+                )}
+                <Link
+                  to="/behaviour"
+                  className="text-xs font-semibold text-[#2E7D32] hover:text-[#1B5E20] dark:text-emerald-400 flex items-center gap-1"
+                >
+                  Full Collar Telemetry <ArrowRight className="w-3.5 h-3.5" />
+                </Link>
+              </div>
             }
           />
+
+          {/* Separate API Outage vs Sensor Staleness Banner (never hides last known readings) */}
+          {(backendStatus === 'offline' || fetchError) && dashboardData && (
+            <div className="mb-4 p-3 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-800 rounded-xl flex items-center justify-between gap-3 text-xs text-red-900 dark:text-red-200">
+              <span>
+                <strong>Backend temporarily unreachable</strong> — preserving last actual readings from {formatDateTime(hw?.last_received_at || dashboardData?.sensor?.received_at)}. Retrying automatically...
+              </span>
+              <button
+                onClick={refreshNow}
+                className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-semibold hover:bg-red-700 shrink-0"
+              >
+                Retry Now
+              </button>
+            </div>
+          )}
+
+          {backendStatus === 'online' && (hw?.status === 'stale' || hw?.status === 'offline') && (
+            <div className="mb-4 p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+              <span>
+                <strong>API online</strong>, sensor stream paused ({formatRelativeSeconds(hw?.seconds_since_last_reading)} since last packet). Displaying last actual reading — live mode will resume automatically when ESP32 reconnects.
+              </span>
+            </div>
+          )}
+
+          {/* Guidance Banner if Selected Cow has No Collar Attached */}
+          {hw?.status === 'waiting_for_sensor_data' && (
+            <div className="mb-4 p-3.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200 shadow-xs">
+              <div className="flex items-center gap-2.5">
+                <Radio className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 animate-pulse" />
+                {selectedCowId === 'COW-001' ? (
+                  <span>
+                    Awaiting first live HTTP packet for <strong>COW-001</strong> from collar <strong>ESP32_001</strong>. Check Wi-Fi, target URL, and power LED.
+                  </span>
+                ) : (
+                  <span>
+                    No hardware readings received for <strong>{selectedCowId}</strong>. You can link collar <strong>ESP32_001</strong> to this animal below.
+                  </span>
+                )}
+              </div>
+              {selectedCowId !== 'COW-001' && (
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={async () => {
+                      try {
+                        await apiClient.post(`/cows/${selectedCowId}/assign-collar?device_id=ESP32_001`);
+                        refreshNow();
+                      } catch (e) {
+                        console.error(e);
+                      }
+                    }}
+                    className="px-3 py-1.5 bg-amber-600 text-white rounded-lg font-semibold hover:bg-amber-700 transition-colors"
+                  >
+                    Link Collar to {selectedCowId}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* 7 Channels Quick Strip */}
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 mb-4">

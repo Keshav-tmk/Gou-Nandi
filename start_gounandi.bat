@@ -7,8 +7,15 @@ echo.
 
 cd /d "%~dp0"
 
+echo Cleaning up any existing process on port 8000...
+for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":8000 " ^| findstr "LISTENING"') do taskkill /F /T /PID %%a >nul 2>&1
+
 echo [1/3] Starting FastAPI Backend on http://0.0.0.0:8000 ...
-start "GouNandi Backend (Port 8000)" cmd /k ".\venv\Scripts\python.exe -m uvicorn src.10_api:app --host 0.0.0.0 --port 8000 --reload"
+if exist ".\.venv312\Scripts\python.exe" (
+    start "GouNandi Backend (Port 8000)" cmd /k ".\.venv312\Scripts\python.exe -m uvicorn src.10_api:app --host 0.0.0.0 --port 8000 --reload"
+) else (
+    start "GouNandi Backend (Port 8000)" cmd /k ".\.venv\Scripts\python.exe -m uvicorn src.10_api:app --host 0.0.0.0 --port 8000 --reload"
+)
 
 echo [2/3] Starting Vite React Frontend on http://localhost:5173 ...
 start "GouNandi Frontend (Port 5173)" cmd /k "cd frontend && npm run dev"

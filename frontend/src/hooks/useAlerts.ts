@@ -8,7 +8,7 @@ import { LivestockAlert } from '../types/alerts';
 import { useAppStore } from '../store/appStore';
 
 export function useAlerts() {
-  const { isDemoMode } = useAppStore();
+  const { isDemoMode, setActiveAlerts, removeActiveAlert } = useAppStore();
   const [alerts, setAlerts] = useState<LivestockAlert[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -27,7 +27,9 @@ export function useAlerts() {
     try {
       const res = await alertsService.getHerdAlerts();
       if (!isMounted.current) return;
-      setAlerts(res.active || []);
+      const active = res.active || [];
+      setAlerts(active);
+      setActiveAlerts(active);
       setError(null);
     } catch (err: any) {
       if (!isMounted.current) return;
@@ -37,18 +39,19 @@ export function useAlerts() {
         setIsLoading(false);
       }
     }
-  }, [isDemoMode]);
+  }, [isDemoMode, setActiveAlerts]);
 
   const resolveAlert = useCallback(
     async (alertId: string) => {
       try {
         await alertsService.resolveAlert(alertId);
         setAlerts((prev) => prev.filter((a) => a.id !== alertId));
+        removeActiveAlert(alertId);
       } catch (err) {
         console.error('Failed to resolve alert:', err);
       }
     },
-    []
+    [removeActiveAlert]
   );
 
   useEffect(() => {

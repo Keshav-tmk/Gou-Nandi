@@ -21,7 +21,7 @@ export function useTelemetry(cowIdOverride?: string) {
     setLastErrorMessage,
   } = useAppStore();
 
-  const targetCowId = cowIdOverride || selectedCowId;
+  const targetCowId = cowIdOverride !== undefined ? cowIdOverride : selectedCowId;
 
   const [dashboardData, setDashboardData] = useState<LiveDashboardResponse | null>(null);
   const [waveformPoints, setWaveformPoints] = useState<TelemetryPoint[]>([]);
@@ -33,10 +33,12 @@ export function useTelemetry(cowIdOverride?: string) {
   const isFetchingRef = useRef<boolean>(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const timerIdRef = useRef<any>(null);
+  const prevCowIdRef = useRef<string>(targetCowId);
 
   // Fetch function with overlap guard and AbortController
   const fetchTelemetry = useCallback(
     async (isManualRefresh = false) => {
+      if (!targetCowId) return;
       if (isFetchingRef.current) return;
       if (!isMounted.current) return;
 
@@ -90,7 +92,12 @@ export function useTelemetry(cowIdOverride?: string) {
         if (!isMounted.current) return;
         if (err.name !== 'AbortError') {
           setFetchError(err.message || 'Failed to fetch telemetry');
-          setBackendStatus('offline');
+          // If the server responded with an HTTP status code, API is reachable!
+          if (!err.status || (err.status >= 500 && err.status !== 501)) {
+            setBackendStatus('offline');
+          } else {
+            setBackendStatus('online');
+          }
           setLastErrorMessage(err.message);
         }
       } finally {
@@ -104,15 +111,20 @@ export function useTelemetry(cowIdOverride?: string) {
     [targetCowId, isDemoMode, setBackendStatus, setLastSuccessfulSync, setLastErrorMessage]
   );
 
-  // Reset & hydrate waveform when cow changes to prevent cross-cow leakage
+  // Reset & hydrate waveform ONLY when switching to a genuinely different cow.
+  // Never clear existing readings when backend connection temporarily blips.
   useEffect(() => {
     let isCancelled = false;
-    setWaveformPoints([]);
-    setDashboardData(null);
-    setIsLoading(true);
+    const cowChanged = prevCowIdRef.current !== targetCowId;
+    if (cowChanged) {
+      prevCowIdRef.current = targetCowId;
+      setWaveformPoints([]);
+      setDashboardData(null);
+      setIsLoading(Boolean(targetCowId));
+    }
     setFetchError(null);
 
-    if (!isDemoMode) {
+    if (!isDemoMode && targetCowId) {
       telemetryService
         .getRecentReadings(targetCowId, 25)
         .then((res: any) => {
@@ -126,7 +138,9 @@ export function useTelemetry(cowIdOverride?: string) {
         .catch(() => {});
     }
 
-    fetchTelemetry();
+    if (targetCowId) {
+      fetchTelemetry();
+    }
 
     return () => {
       isCancelled = true;
