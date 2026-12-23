@@ -1,241 +1,280 @@
-# Smart Livestock Monitoring System — AI & IoT Backend
+# GouNandi — Smart Livestock Health & Behaviour Monitoring System
 
-A production-grade Python FastAPI backend and machine-learning inference engine for cow behaviour monitoring, abnormal activity detection, rumination analysis, experimental estrus and lameness screening, and genuine ESP32 hardware telemetry ingestion.
+GouNandi is an IoT and Machine Learning system for monitoring dairy cattle behaviour, activity anomalies, rumination, estrus (heat) surges, and locomotion health. It connects an ESP32 + MPU-6050 smart collar to a FastAPI backend, SQLite database, Scikit-Learn inference engine, and a React dashboard with real-time heat-activity popup notifications.
 
----
-
-## 1. System Overview
-
-- **Target Animal**: Lakshmi (Cow ID: `COW-001`)
-- **Recommended Python**: **Python 3.12** (verified with Python 3.12.10)
-- **Framework**: FastAPI + Uvicorn
-- **ML Framework**: Scikit-Learn 1.9.1 (exact match with trained model serialization), Joblib 1.6.0, NumPy 2.5.4, SciPy 1.18.1
-- **IoT Hardware**: ESP32 collar unit (IMU 9-DOF: BNO055 / MPU9250 accelerometer, gyroscope, magnetometer, orientation quaternion + DS18B20 contact temperature)
+> **Disclaimer:** AI predictions are behavioural and statistical screening indicators only and are not veterinary diagnoses.
 
 ---
 
-## 2. Windows 11 & Application Control Diagnostics
+## Table of Contents
 
-On Windows 11 with **Smart App Control (SAC)** or **Code Integrity Policies** enabled (`CodeIntegrityPolicyEnforcementStatus: 2`), unsigned `.pyd` dynamic libraries that are uncataloged in Microsoft's Intelligent Security Graph (such as pre-release Python 3.14 alpha wheels or certain unsigned C-extensions like `tslib` / `np_datetime`) are blocked with:
+- [Features](#features)
+- [Tech Stack](#tech-stack)
+- [Architecture](#architecture)
+- [Project Structure](#project-structure)
+- [Prerequisites](#prerequisites)
+- [Installation](#installation)
+- [Environment Variables](#environment-variables)
+- [Running the Project](#running-the-project)
+- [API Endpoints](#api-endpoints)
+- [Database Tables](#database-tables)
+- [Testing](#testing)
+- [Troubleshooting](#troubleshooting)
+- [Future Work](#future-work)
+- [License](#license)
+
+---
+
+## Features
+
+### Implemented
+- **Dual-Core ESP32 Firmware (`v5.0`)**:
+  - Core 1 samples the MPU-6050 (`0x68`) at 1 Hz into a 60-frame ring buffer.
+  - Core 0 handles Wi-Fi auto-reconnect with exponential backoff, mDNS LAN discovery, UTC NTP sync, and HTTP/HTTPS retries using `X-Reading-Id` and `X-Queued-Age-Ms` headers.
+- **72-Feature IMU Pipeline**: Extracts 8 statistical features across 6 raw IMU channels (`accel_x/y/z`, `gyro_x/y/z`) and 3 derived magnitude signals (`accel_magnitude`, `dynamic_acceleration`, `gyro_magnitude`).
+- **5-Module AI Engine**:
+  - **Behaviour Classification**: Random Forest (`grazing`, `resting`, `walking`, `head_nodding`, `active_mount`) — 92.90% test accuracy on unseen recordings.
+  - **Anomaly Detection**: Isolation Forest calibrated on routine `grazing` motion.
+  - **Rumination Screening**: Hardware Random Forest — 92.72% CV accuracy, 0.9576 ROC-AUC.
+  - **Estrus (Heat) Surveillance**: Evaluates mounting probability and dynamic activity surges.
+  - **Locomotion & Thermal Check**: Estimates gait asymmetry (1.0–5.0 score) and checks contact temperature if attached (reports `NOT_CONFIGURED` otherwise).
+- **Real-Time Heat Notifications (SSE)**: Pushes immediate `alert_triggered` and `alert_resolved` events via `GET /alerts/stream` to display instant popup alerts and chimes in the dashboard.
+- **Multi-Farmer Isolation**: PBKDF2-HMAC-SHA256 password hashing, HS256 JWT authentication, and per-farmer cow/telemetry access control.
+
+### Planned
+- DS18B20 temperature probe and GPIO34 battery ADC divider integration.
+- ESP32 flash buffering (LittleFS/SPIFFS) for longer offline storage.
+- Deep-sleep / wake-on-motion power management and LoRaWAN support.
+
+---
+
+## Tech Stack
+
+- **Firmware**: C++, Arduino-ESP32, FreeRTOS, Wire (I2C)
+- **Backend**: Python 3.12.10, FastAPI 0.162.0, Uvicorn 0.54.0, Pydantic 2.14.1, PyJWT 2.15.1
+- **ML / Data**: Scikit-Learn 1.9.1, NumPy 2.5.4, SciPy 1.18.1, Joblib 1.6.0
+- **Database**: SQLite 3 (WAL mode)
+- **Frontend**: React 18.3.1, TypeScript, Vite 5.4.11, Tailwind CSS 3.4.15, Zustand 5.0.16, Recharts 3.10.1
+- **Testing & Deployment**: Pytest 9.2.0, Render (`render.yaml`), Vercel (`frontend/vercel.json`)
+
+---
+
+## Architecture
+
+1. **ESP32 Collar (`iot/firmware/esp32/esp32_collar.ino`)**: Reads 6-axis MPU-6050 values at 1 Hz on Core 1 and sends JSON telemetry to `POST /sensor-data` on Core 0.
+2. **FastAPI Backend (`src/10_api.py`)**: Validates payloads, deduplicates retries via `reading_id`, stores records in SQLite (`data/gounandi.db`), updates the per-cow AI buffer (`src/ai/inference.py`), and broadcasts new heat/health alerts over SSE.
+3. **Web Dashboard (`frontend/`)**: Polls live telemetry and health endpoints, renders waveforms and AI cards, and listens to `/alerts/stream` for instant heat popups.
+
+---
+
+## Project Structure
+
 ```text
-ImportError: DLL load failed while importing tslib: An Application Control policy has blocked this file.
+livestock_ai_phase2/
+├── app.py                              # FastAPI entrypoint
+├── render.yaml                         # Render deployment config
+├── requirements.txt                    # Python dependencies
+├── pytest.ini                          # Pytest configuration
+├── start_gounandi.bat                  # Windows startup script
+├── data/                               # SQLite database and training datasets
+├── models/
+│   ├── hardware_compatible/            # Active 72-feature IMU models
+│   ├── estrus/                         # Daily baseline estrus model
+│   └── lameness/                       # Daily baseline lameness model
+├── outputs/                            # Evaluation metrics and runtime logs
+├── iot/
+│   ├── firmware/esp32/esp32_collar.ino # ESP32 dual-core firmware
+│   ├── sensor_configs/sensor_pins.h    # Pin definitions
+│   └── simulation/esp32_collar_simulator.py # Telemetry simulator
+├── src/
+│   ├── 10_api.py                       # FastAPI REST & SSE server
+│   ├── database.py                     # SQLite WAL manager & auth utilities
+│   ├── ai/
+│   │   ├── feature_extraction.py       # 72-feature extractor
+│   │   ├── inference.py                # 5-module inference & SSE pub/sub
+│   │   └── train_*.py                  # Model training scripts
+│   └── 01..14_*.py                     # Data & training utilities
+├── frontend/
+│   ├── .env.example                    # Frontend env template
+│   ├── .env.production                 # Production API URL
+│   ├── vercel.json                     # Vercel rewrite rules
+│   ├── vite.config.ts                  # Vite proxy config
+│   ├── package.json
+│   └── src/                            # React components, hooks, pages, services, store
+├── scripts/                            # PowerShell launch & verification helpers
+└── tests/                              # Automated pytest suite (74 tests)
 ```
-
-### Approved Architecture Resolution:
-1. **Official Python 3.12.10**: Created a clean virtual environment `.venv312` utilizing signed official Python 3.12 binaries and `scikit-learn==1.9.1`.
-2. **Resilient Feature Ingestion**: Replaced the fragile `pd.DataFrame` C-extension bottleneck inside `src/10_api.py` with pure NumPy array feature packing and aggregation (`prepare_feature_array` and `aggregate_rumination_readings`). All models execute natively without triggering App Control blocks.
 
 ---
 
-## 3. Environment Setup & Installation
+## Prerequisites
 
-### Option A: Quick Setup (PowerShell)
+- Python `3.12.10`
+- Node.js `18+` and `npm`
+- Optional for hardware: `ESP32-WROOM-32`, `MPU-6050` (`SDA -> GPIO21`, `SCL -> GPIO22`), Arduino IDE
+
+---
+
+## Installation
+
+### 1. Clone Repository
+```bash
+git clone https://github.com/Keshav-tmk/Gou-Nandi.git
+cd Gou-Nandi
+```
+*(If working inside the nested project directory, `cd livestock_ai_phase2`.)*
+
+### 2. Backend Setup
+Windows (PowerShell):
 ```powershell
-# 1. Verify Python 3.12 is installed
-py -3.12 --version
-
-# 2. Create the clean virtual environment
 py -3.12 -m venv .venv312
-
-# 3. Activate the environment
 .\.venv312\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
 
-# 4. Install tested dependencies
-pip install -r requirements.txt --trusted-host pypi.org --trusted-host files.pythonhosted.org
+macOS / Linux:
+```bash
+python3.12 -m venv .venv312
+source .venv312/bin/activate
+pip install -r requirements.txt
+```
+
+### 3. Frontend Setup
+```bash
+cd frontend
+npm install
+cd ..
 ```
 
 ---
 
-## 4. Running the Server
+## Environment Variables
 
-### Automated Startup Script
-Run the robust PowerShell startup script from the project root:
+### Backend (Optional)
+Defaults work out of the box. Override in your environment if needed:
+
+```env
+HOST=0.0.0.0
+PORT=8000
+GOUNANDI_STALE_THRESHOLD_SEC=15.0
+GOUNANDI_OFFLINE_THRESHOLD_SEC=45.0
+FORWARD_TO_CLOUD=1
+GOUNANDI_CLOUD_URL=https://gou-nandi.onrender.com
+```
+
+### Frontend (`frontend/.env.example`)
+```env
+VITE_API_BASE_URL=https://gou-nandi.onrender.com
+```
+In local development on port `5173`, `frontend/vite.config.ts` proxies API and SSE routes to `http://127.0.0.1:8000`.
+
+---
+
+## Running the Project
+
+### Quick Start (Windows)
+```bat
+start_gounandi.bat
+```
+
+### Manual Start
+1. **Backend** (use `0.0.0.0` so LAN ESP32 devices can reach port `8000`):
+   ```powershell
+   .\.venv312\Scripts\python.exe -m uvicorn src.10_api:app --host 0.0.0.0 --port 8000 --reload
+   ```
+2. **Frontend**:
+   ```bash
+   cd frontend
+   npm run dev
+   ```
+   Open `http://localhost:5173/` (API docs at `http://localhost:8000/docs`).
+
+3. **Hardware Firmware (`iot/firmware/esp32/esp32_collar.ino`)**:
+   - Set `WIFI_SSID`, `WIFI_PASSWORD`, and `#define USE_LOCAL_SERVER` (`1` for LAN, `0` for Render HTTPS).
+   - Ensure Windows Firewall allows inbound TCP port `8000` on your active Wi-Fi profile.
+
+4. **Simulator (Without Physical Hardware)**:
+   ```powershell
+   .\.venv312\Scripts\python.exe iot/simulation/esp32_collar_simulator.py --url http://127.0.0.1:8000 --cow-id COW-001 --mode mount --batches 5
+   ```
+
+---
+
+## API Endpoints
+
+- **Health & Status**: `GET /`, `GET /health`, `GET /status`
+- **Telemetry**: `POST /sensor-data`, `POST /sensor-data/batch`, `GET /sensor-data/latest`, `GET /sensor-data/recent`, `GET /sensor-data/window-features`
+- **Real-Time AI**: `GET /ai/status`, `GET /ai/latest`, `GET /ai/history`, `GET /ai/behaviour`, `GET /ai/anomalies`, `GET /ai/rumination`, `GET /ai/estrus`, `GET /ai/lameness`
+- **Dashboard & Analytics**: `GET /dashboard/api/live`, `GET /analytics/summary`
+- **Alerts & SSE**: `GET /alerts`, `GET /alerts/stream`, `POST /alerts/{alert_id}/resolve`
+- **Auth & Herd**: `POST /auth/register`, `POST /auth/login`, `GET /auth/me`, `GET/POST /cows`, `POST /cows/{cow_id}/assign-collar`
+
+---
+
+## Database Tables
+
+SQLite (`data/gounandi.db`) runs in WAL mode with foreign keys enabled:
+
+- `farmers`: Farmer credentials and contact info
+- `farms`: Farm metadata linked to farmers
+- `cows`: Cattle profiles and assigned collar IDs
+- `device_mappings`: ESP32 `device_id` to `cow_id` bindings
+- `alerts`: Persisted livestock alerts and resolution timestamps
+- `sensor_readings`: Time-series IMU readings with unique `reading_id` index, `collected_at`, `received_at`, and `queued_age_ms`
+
+---
+
+## Screenshots / Demo
+
+Place screenshots under `docs/screenshots/` and link them here:
+
+- Dashboard: `![Dashboard](docs/screenshots/dashboard.png)` *(Placeholder)*
+- Heat Alert Popup: `![Heat Alert](docs/screenshots/heat-alert.png)` *(Placeholder)*
+- Herd Analytics: `![Analytics](docs/screenshots/analytics.png)` *(Placeholder)*
+
+---
+
+## Testing
+
+**Backend (`74` tests):**
 ```powershell
-.\scripts\start_backend.ps1
+.\.venv312\Scripts\python.exe -m pytest tests/ -q
 ```
-*Options:*
-- `-HostAddress <IP>`: Default `127.0.0.1` (use `0.0.0.0` or local LAN IP to connect from a physical phone).
-- `-Port <int>`: Default `8000`. Detects port conflicts and displays the owning process.
-- `-Reload`: Enable live auto-reloading for development.
 
-### Manual Startup Command
-```powershell
-.\.venv312\Scripts\python.exe -m uvicorn src.10_api:app --host 127.0.0.1 --port 8000
+**Frontend type-check & build:**
+```bash
+cd frontend
+npx tsc --noEmit
+npm run build
 ```
 
 ---
 
-## 5. Running Automated Tests
+## Troubleshooting
 
-### Comprehensive Pytest Suite
-Runs 20 unit and integration tests covering root, health, status, all five ML inference endpoints, input schema validation, non-finite rejection, and ESP32 ingestion:
-```powershell
-.\scripts\test_backend.ps1
-```
-
-### Live Server Integration Test
-Starts tests against an active, running server instance:
-```powershell
-# In terminal 1:
-.\scripts\start_backend.ps1
-
-# In terminal 2:
-.\scripts\test_backend.ps1 -LiveServer
-# Or directly:
-.\.venv312\Scripts\python.exe test_api.py
-```
+- **ESP32 `HTTP error: -1` (connection refused)**: Confirm FastAPI is running on `--host 0.0.0.0 --port 8000`, Windows Firewall permits port `8000`, and `LOCAL_FALLBACK_IP` matches your PC's current IPv4 if mDNS is blocked.
+- **Dashboard shows `API OFFLINE`**: Check `http://127.0.0.1:8000/health` and reset the API URL in the dashboard **Settings** page if needed.
+- **`Accumulating window (X/20)`**: At least 20 valid 6-axis readings are required in the rolling buffer before AI predictions populate.
+- **Windows 11 DLL errors**: Use signed Python `3.12.10` in `.venv312` rather than pre-release Python `3.14`.
 
 ---
 
-## 6. Model Artifacts & Preserved Bundles
+## Future Work
 
-All original model artifacts are preserved in `models/` without retraining or modification:
-- `models/cow_behaviour_random_forest.joblib` (175 features, Random Forest pipeline)
-- `models/cow_activity_isolation_forest.joblib` (176 features, Isolation Forest)
-- `models/rumination_classifier_bundle.joblib` (11 sensor columns, 88 statistical features)
-- `models/estrus/oestrus_day_random_forest.joblib` (67 features, threshold = 0.12)
-- `models/lameness/lameness_day_random_forest.joblib` (67 features, threshold = 0.50)
+- Physical DS18B20 temperature probe and GPIO34 battery ADC divider integration.
+- Flash-backed ring buffering (LittleFS/SPIFFS) for longer Wi-Fi outages.
+- Deep-sleep power optimization and LoRaWAN gateway support.
 
 ---
 
-## 7. API Endpoints & Request/Response Formats
+## Contributing
 
-### 1. `GET /` — Root Status
-Returns API version, available routes, and hardware metadata.
-
-### 2. `GET /health` — Health & Model Readiness
-Distinguishes between API process availability and ML model readiness:
-```json
-{
-  "status": "ready",
-  "api_online": true,
-  "models_ready": true,
-  "behaviour_model_loaded": true,
-  "anomaly_model_loaded": true,
-  "rumination_model_loaded": true,
-  "estrus_model_loaded": true,
-  "lameness_model_loaded": true,
-  "behaviour_feature_count": 175,
-  "anomaly_feature_count": 176,
-  "rumination_feature_count": 88
-}
-```
-
-### 3. `GET /status` — Monitoring & Telemetry Status
-Consolidates pipeline status from `outputs/combined_monitoring_status.json` with live hardware connection state (`"receiving_data"` or `"waiting_for_sensor_data"`).
-
-### 4. `POST /predict/behaviour` — Behaviour Classification
-Expects the 175 exact features from `cow_behaviour_random_forest.joblib`:
-```json
-{
-  "features": {
-    "BNO055_ax_world_mean": 0.05,
-    "...": 0.0
-  }
-}
-```
-**Response**:
-```json
-{
-  "predicted_behaviour": "resting",
-  "model": "Random Forest",
-  "input_feature_count": 175,
-  "class_probabilities": {
-    "active mounting": 0.02,
-    "grazing": 0.08,
-    "head nodding": 0.05,
-    "resting": 0.82,
-    "walking": 0.03
-  }
-}
-```
-
-### 5. `POST /detect/anomaly` — Activity Anomaly Detection
-Expects the 176 exact features from `cow_activity_isolation_forest.joblib`:
-```json
-{
-  "anomaly_detected": true,
-  "model": "Isolation Forest",
-  "input_feature_count": 176,
-  "decision_score": -0.103193,
-  "interpretation": "Unusual sensor pattern detected. Review the observation and its context. This does not prove illness."
-}
-```
-
-### 6. `POST /predict/rumination` — Rumination Monitoring
-Accepts a temporal sequence of readings (minimum length: 2) containing the 11 required sensor columns:
-```json
-{
-  "readings": [
-    {
-      "acc_x": 0.1, "acc_y": 0.2, "acc_z": 0.15,
-      "mag_x": 20.0, "mag_y": -10.0, "mag_z": 40.0,
-      "gir_x": 0.01, "gir_y": 0.02, "gir_z": 0.0,
-      "displacement_speed": 0.05, "any_saturated": 0.0
-    },
-    {
-      "acc_x": 0.12, "acc_y": 0.22, "acc_z": 0.14,
-      "mag_x": 20.1, "mag_y": -9.9, "mag_z": 40.1,
-      "gir_x": 0.01, "gir_y": 0.02, "gir_z": 0.0,
-      "displacement_speed": 0.06, "any_saturated": 0.0
-    }
-  ]
-}
-```
-
-### 7. `POST /predict/estrus` & `POST /predict/lameness`
-Accept 67 daily summary features and apply calibrated thresholds (`0.12` for estrus, `0.50` for lameness).
-
-### 8. `POST /sensor-data` & `POST /sensor-data/batch` — ESP32 Ingestion
-Ingests single packets or high-frequency 20-sample batches (10 Hz) directly from ESP32 microcontrollers:
-```json
-[
-  {
-    "cow_id": "COW-001",
-    "device_id": "ESP32-COLLAR-01",
-    "timestamp": "2026-10-29T08:00:00Z",
-    "sensors": {
-      "accel_x": 0.05,
-      "accel_y": 0.95,
-      "accel_z": 0.15,
-      "gyro_x": 1.5,
-      "gyro_y": -0.8,
-      "gyro_z": 0.3,
-      "temperature_c": 38.6
-    }
-  }
-]
-```
-
-### 9. Real-Time Hardware-Compatible AI Endpoints
-The real-time AI service evaluates all five modules from rolling 6-channel IMU windows:
-- `GET /dashboard` — Interactive glassmorphic HTML5 web dashboard with real-time waveform and all 5 module cards.
-- `GET /ai/status` — Operational status and input dimensions of all 5 active AI models.
-- `GET /ai/latest?cow_id=COW-001` — Returns unified 5-module prediction schema:
-  * `behaviour`: Predicted activity class (`grazing`, `resting`, `walking`, `active_mount`, `head_nodding`) and probabilities.
-  * `anomaly`: Isolation Forest score and baseline deviation alert.
-  * `rumination`: Hardware Random Forest cud chewing detection (`is_ruminating`, probability, chewing rhythm score).
-  * `estrus`: Mount detection and dynamic activity surge risk level (`LOW`, `MODERATE`, `HIGH`).
-  * `lameness`: Gait asymmetry index, locomotion score (1.0 to 5.0), and DS18B20 thermal health status.
-- `GET /ai/history?cow_id=COW-001` — Time-stamped 6-column prediction audit trail.
-- `GET /ai/rumination?cow_id=COW-001` — Dedicated rumination chewing metrics.
-- `GET /ai/estrus?cow_id=COW-001` — Dedicated estrus heat surveillance metrics.
-- `GET /ai/lameness?cow_id=COW-001` — Dedicated locomotion and thermal health metrics.
+1. Create a branch (`git checkout -b feat/your-change`).
+2. Run `pytest tests/ -q` and `cd frontend && npx tsc --noEmit && npm run build`.
+3. Do not commit `.db`, `.db-wal`, `.db-shm`, `.env`, or `outputs/jwt_secret.key`.
 
 ---
 
-## 9. ESP32 Collar Telemetry Simulator
+## License
 
-Run the hardware collar simulator to stream genuine 10 Hz telemetry batches into the running system:
-```powershell
-.\.venv312\Scripts\python.exe iot\simulation\esp32_collar_simulator.py --url http://127.0.0.1:8000 --cow-id COW-001 --batches 10 --interval 2.0 --mode cycle
-```
-Supported modes: `cycle`, `grazing`, `rumination`, `walking`, `active_mount`, `fever`, `lameness`.
-
----
-
-## 10. Limitations & Clinical Boundaries
-
-1. **Hardware Telemetry vs. Simulation**: Running test scripts with synthetic feature vectors validates software integration and mathematical pipelines, but does NOT validate real-world physical livestock behavior.
-2. **Veterinary Disclaimer**: Predictions are research-prototype screening signals, not veterinary diagnoses.
-3. **Sensor Placement**: DS18B20 external contact temperature reflects skin/collar surface, not core body temperature.
+No `LICENSE` file is currently present in this repository. All rights reserved unless a license is added.
